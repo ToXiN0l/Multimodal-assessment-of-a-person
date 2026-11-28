@@ -267,7 +267,6 @@ class RecruitViewDataset(Dataset):
                 torch.save({"video_u8": video_u8, "audio_i16": audio_i16}, tmp_path)
                 tmp_path.replace(cache_path)
 
-        # Поддержка как 5D-кеша (W, 16, 3, H, W), так и старого 4D-кеша (16, 3, H, W)
         if video_u8.ndim == 4:
             video_u8 = video_u8.unsqueeze(0)
 

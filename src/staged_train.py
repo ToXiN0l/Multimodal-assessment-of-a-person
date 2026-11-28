@@ -124,12 +124,12 @@ def train_unimodal_branch(
     device: torch.device,
     rank: int,
     local_rank: int,
-    world_size: int,
     save_dir: Path,
     epochs: int,
     backbone_lr: float,
     head_lr: float,
     backbone_wd: float,
+    head_wd : float,
     patience: int,
 ) -> Tuple[Path, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Dict[str, float]]:
     model = UnimodalRegressor(encoder=encoder, modality=modality).to(device)
@@ -155,7 +155,7 @@ def train_unimodal_branch(
         for group in (
             {"params": bb_decay, "lr": backbone_lr, "weight_decay": backbone_wd},
             {"params": bb_no_decay, "lr": backbone_lr, "weight_decay": 0.0},
-            {"params": head_decay, "lr": head_lr, "weight_decay": 0.05},
+            {"params": head_decay, "lr": head_lr, "weight_decay": head_wd},
             {"params": head_no_decay, "lr": head_lr, "weight_decay": 0.0},
         )
         if group["params"]
@@ -166,7 +166,7 @@ def train_unimodal_branch(
         max_lr=[group["lr"] for group in param_groups],
         epochs=epochs,
         steps_per_epoch=len(train_loader),
-        pct_start=0.2,
+        pct_start=0.15,
     )
 
     best_rho = -float("inf")
@@ -279,7 +279,7 @@ def fit_crmf_stage(
         max_lr=max_lrs,
         epochs=epochs,
         steps_per_epoch=len(train_loader),
-        pct_start=0.2,
+        pct_start=0.15,
     )
 
     no_improve = 0
@@ -542,8 +542,8 @@ def run_staged(
     crmf = CRMF(
         d_model=768,
         unfreeze_layers=6,
-        video_unfreeze_layers=6,
-        num_audio_tokens=32,
+        video_unfreeze_layers=4,
+        num_audio_tokens=8,
         video_model_name="MCG-NJU/videomae-base",
     )
     collator = CRMFCollator(crmf.extractor.tokenizer, max_text_len=512)
@@ -555,7 +555,7 @@ def run_staged(
         sampler=train_sampler,
         num_workers=num_workers,
         pin_memory=True,
-        persistent_workers=True,
+        persistent_workers=False,
         collate_fn=collator,
     )
     val_loader = DataLoader(
@@ -583,9 +583,10 @@ def run_staged(
 
     # Этап 1: Независимое дообучение трёх модальностей
     unimodal_configs = [
-        ("text", crmf.extractor.text, 10, 1.5e-5, 2.0e-4, 0.05, 4),
-        ("audio", crmf.extractor.audio, 14, 5.0e-6, 1.0e-4, 0.05, 4),
-        ("video", crmf.extractor.video, 12, 8.0e-6, 1.2e-4, 0.05, 4),
+        ("video", crmf.extractor.video, 14, 8.0e-6, 4.0e-5, 0.08, 0.15, 5),
+        ("text",  crmf.extractor.text,  10, 1.5e-5, 2.0e-4, 0.05, 0.05, 4),
+        ("audio", crmf.extractor.audio, 14, 5.0e-6, 1.0e-4, 0.05, 0.05, 4),
+        
     ]
     encoder_paths: Dict[str, Path] = {}
     unimodal_val_preds: List[np.ndarray] = []
@@ -593,7 +594,7 @@ def run_staged(
     val_targets_ref: Optional[np.ndarray] = None
     test_targets_ref: Optional[np.ndarray] = None
     stage1_summary: Dict[str, Dict[str, float]] = {}
-    for modality, encoder, epochs, bb_lr, hd_lr, bb_wd, patience in unimodal_configs:
+    for modality, encoder, epochs, bb_lr, hd_lr, bb_wd, hd_wd, patience in unimodal_configs:
         enc_path, val_pred, val_true, test_pred, test_true, branch_metrics = train_unimodal_branch(
             modality=modality,
             encoder=encoder,
@@ -604,12 +605,12 @@ def run_staged(
             device=device,
             rank=rank,
             local_rank=local_rank,
-            world_size=world_size,
             save_dir=save_dir,
             epochs=epochs,
             backbone_lr=bb_lr,
             head_lr=hd_lr,
             backbone_wd=bb_wd,
+            head_wd=hd_wd,
             patience=patience,
         )
         encoder_paths[modality] = enc_path
@@ -755,6 +756,8 @@ def run_staged(
 
 
 if __name__ == "__main__":
-    seed_arg = int(sys.argv[1]) if len(sys.argv) > 1 else 42
-    run_staged(seed=seed_arg)
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
+    run_staged(seed=752)
     dist.destroy_process_group()

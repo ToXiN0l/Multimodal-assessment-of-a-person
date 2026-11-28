@@ -27,9 +27,7 @@ def freeze_except_last(
                     param.requires_grad = True
 
 
-# =====================================================================
-# 1. Энкодеры модальностей (DeBERTa-v3, Wav2Vec2, VideoMAE)
-# =====================================================================
+# Моадльности
 
 class TextEncoder(nn.Module):
     def __init__(
@@ -207,11 +205,11 @@ class AudioEncoder(nn.Module):
 class VideoEncoder(nn.Module):
     def __init__(
         self,
-        model_name: str = "MCG-NJU/videomae-base-finetuned-kinetics",
+        model_name: str = "MCG-NJU/videomae-base",
         d_model: int = 768,
         unfreeze_layers: int = 6,
         mha_heads: int = 8,
-        dropout: float = 0.15,
+        dropout: float = 0.25,
     ) -> None:
         super().__init__()
         self.unfreeze_layers = unfreeze_layers
@@ -273,7 +271,7 @@ class ModalitiesExtractor(nn.Module):
         num_audio_tokens: int = 32,
         text_model_name: str = "microsoft/deberta-v3-base",
         audio_model_name: str = "facebook/wav2vec2-base",
-        video_model_name: str = "MCG-NJU/videomae-base-finetuned-kinetics",
+        video_model_name: str = "MCG-NJU/videomae-base",
     ) -> None:
         super().__init__()
         self.tokenizer = AutoTokenizer.from_pretrained(text_model_name, use_fast=False)
@@ -316,9 +314,7 @@ class ModalitiesExtractor(nn.Module):
         }
 
 
-# =====================================================================
-# 2. Кросс-модальный Pre-Fusion с независимым пулингом и 3-входовым гейтом
-# =====================================================================
+# Pre-Fusion
 
 class PreFusionModule(nn.Module):
     def __init__(
@@ -379,9 +375,7 @@ class PreFusionModule(nn.Module):
         return z_pre, modality_mass, z_pre.new_zeros(())
 
 
-# =====================================================================
-# 3. Римановы операции и геометрические эксперты (H / S / E)
-# =====================================================================
+# Geometry
 
 def cap_norm_smooth(vec: torch.Tensor, max_radius: float) -> torch.Tensor:
     norm = vec.norm(dim=-1, keepdim=True).clamp(min=1e-7)
@@ -609,9 +603,7 @@ class GeometricFusion(nn.Module):
         return self.out_norm(z_fusion + self.refine(z_fusion))
 
 
-# =====================================================================
-# 4. Голова предсказания, винзоризация, CRMFLoss и полная модель CRMF
-# =====================================================================
+# Голова предсказания
 
 def soft_winsorize(targets: torch.Tensor, threshold: float = 1.5, scale: float = 1.5) -> torch.Tensor:
     abs_y = targets.abs()
@@ -763,6 +755,7 @@ class CRMFLoss(nn.Module):
         }
         return backward_loss, task_losses_raw, stats
 
+# Полная модель
 
 class CRMF(nn.Module):
     def __init__(
@@ -771,7 +764,7 @@ class CRMF(nn.Module):
         unfreeze_layers: int = 4,
         video_unfreeze_layers: int = 4,
         num_audio_tokens: int = 32,
-        video_model_name: str = "MCG-NJU/videomae-base-finetuned-kinetics",
+        video_model_name: str = "MCG-NJU/videomae-base",
     ) -> None:
         super().__init__()
         self.extractor = ModalitiesExtractor(
