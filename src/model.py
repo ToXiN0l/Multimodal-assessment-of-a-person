@@ -4,7 +4,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoTokenizer, DebertaV2Model, VideoMAEModel, Wav2Vec2Model
+from transformers import (
+    AutoTokenizer,
+    DebertaV2Model,
+    VideoMAEConfig,
+    VideoMAEForVideoClassification,
+    VideoMAEModel,
+    Wav2Vec2Model,
+)
 
 
 def freeze_except_last(
@@ -54,6 +61,11 @@ class TextEncoder(nn.Module):
             extra_unfreeze=extra,
         )
 
+    def set_head_trainable(self, trainable: bool) -> None:
+        for name, param in self.named_parameters():
+            if not name.startswith("backbone."):
+                param.requires_grad = trainable
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -100,6 +112,11 @@ class AudioEncoder(nn.Module):
             extra_unfreeze=extra,
         )
         self.backbone.freeze_feature_encoder()
+
+    def set_head_trainable(self, trainable: bool) -> None:
+        for name, param in self.named_parameters():
+            if not name.startswith("backbone."):
+                param.requires_grad = trainable
 
     def _encode_chunk(
         self,
@@ -209,7 +226,7 @@ class VideoEncoder(nn.Module):
         d_model: int = 768,
         unfreeze_layers: int = 6,
         mha_heads: int = 8,
-        dropout: float = 0.25,
+        dropout: float = 0.2,
     ) -> None:
         super().__init__()
         self.unfreeze_layers = unfreeze_layers
@@ -217,16 +234,13 @@ class VideoEncoder(nn.Module):
         self.set_backbone_trainable(unfreeze_layers > 0)
 
         cfg = self.backbone.config
-        self.t_out = cfg.num_frames // cfg.tubelet_size
-        hidden_size = cfg.hidden_size
+        self.t_out = cfg.num_frames // cfg.tubelet_size  # 8
+        hidden_size = cfg.hidden_size                    # 768
 
-        self.spatial_norm = nn.LayerNorm(hidden_size)
         self.bilstm = nn.LSTM(hidden_size, hidden_size // 2, batch_first=True, bidirectional=True)
         self.mha = nn.MultiheadAttention(hidden_size, num_heads=mha_heads, dropout=dropout, batch_first=True)
-        self.conv1d = nn.Conv1d(hidden_size, hidden_size, kernel_size=3, padding=1, groups=hidden_size)
-        self.temp_norm = nn.LayerNorm(hidden_size)
-        self.dropout = nn.Dropout(dropout)
-
+        # bias=False у depthwise Conv1d убирает стартовый шум ±0.58 из-за groups=768
+        self.conv1d = nn.Conv1d(hidden_size, hidden_size, kernel_size=3, padding=1, groups=hidden_size, bias=False)
         self.proj = nn.Sequential(
             nn.Linear(hidden_size, d_model),
             nn.LayerNorm(d_model),
@@ -244,19 +258,14 @@ class VideoEncoder(nn.Module):
     def forward(self, pixel_values: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         batch_size = pixel_values.shape[0]
         patches = self.backbone(pixel_values=pixel_values).last_hidden_state
-        frame_features = self.spatial_norm(
-            patches.reshape(batch_size, self.t_out, -1, patches.shape[-1]).mean(dim=2)
-        )
+        # Spatial Average Pooling (Приложение D.1.3) -> (B, 8, 768)
+        f_v = patches.reshape(batch_size, self.t_out, -1, patches.shape[-1]).mean(dim=2)
 
-        f_lstm, _ = self.bilstm(frame_features)
-        f_lstm = self.dropout(f_lstm)
-
+        f_lstm, _ = self.bilstm(f_v)
         f_attn, _ = self.mha(f_lstm, f_lstm, f_lstm, need_weights=False)
-        f_attn = self.dropout(f_attn)
+        f_conv = self.conv1d(f_attn.transpose(1, 2)).transpose(1, 2)
 
-        f_conv = self.dropout(self.conv1d(f_attn.transpose(1, 2)).transpose(1, 2))
-
-        video_tokens = self.proj(self.temp_norm(frame_features + f_lstm + f_attn + f_conv))
+        video_tokens = self.proj(f_lstm + f_attn + f_conv)
         video_mask = torch.ones(video_tokens.shape[:2], dtype=torch.long, device=video_tokens.device)
         return video_tokens, video_mask
 
@@ -266,7 +275,7 @@ class ModalitiesExtractor(nn.Module):
         self,
         d_model: int = 768,
         unfreeze_layers: int = 4,
-        video_unfreeze_layers: int = 4,
+        video_unfreeze_layers: int = 6,
         max_audio_sec: Optional[float] = 60.0,
         num_audio_tokens: int = 32,
         text_model_name: str = "microsoft/deberta-v3-base",
@@ -320,12 +329,18 @@ class PreFusionModule(nn.Module):
     def __init__(
         self,
         d_model: int = 768,
-        num_layers: int = 3,  # 3 слоя приближают модель к 408M / 172M из статьи
+        num_layers: int = 3,
         num_heads: int = 8,
         dim_feedforward: int = 3072,
-        dropout: float = 0.15,
+        dropout: float = 0.2,
+        balanced_pool: bool = False,
+        modality_dropout: float = 0.30,
+        balance_weight: float = 1.0,
     ) -> None:
         super().__init__()
+        self.balanced_pool = balanced_pool
+        self.modality_dropout = modality_dropout
+        self.balance_weight = balance_weight
         self.modality_embeddings = nn.Parameter(torch.randn(3, d_model) * 0.02)
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
@@ -343,6 +358,20 @@ class PreFusionModule(nn.Module):
             enable_nested_tensor=False,
         )
         self.attn_pool = nn.Linear(d_model, 1, bias=False)
+        self.mod_pool = nn.Linear(d_model, 1, bias=False) if balanced_pool else None
+
+    def forward_video_only(
+        self,
+        h_v: torch.Tensor,
+        m_v: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        e_v = self.modality_embeddings[2].view(1, 1, -1)
+        h_fused = self.transformer(h_v + e_v, src_key_padding_mask=(m_v == 0))
+
+        scores = self.attn_pool(h_fused).squeeze(-1).masked_fill(m_v == 0, -1e9)
+        weights = torch.softmax(scores.float(), dim=1).to(h_fused.dtype)
+        z_pre = torch.bmm(weights.unsqueeze(1), h_fused).squeeze(1)
+        return z_pre, {"text": 0.0, "audio": 0.0, "video": 1.0}
 
     def forward(
         self,
@@ -361,18 +390,64 @@ class PreFusionModule(nn.Module):
             offset += tokens.shape[1]
 
         concat_tokens = torch.cat(parts, dim=1)
-        concat_mask = torch.cat(masks, dim=1)
+        concat_mask = torch.cat(masks, dim=1).clone()
+        batch_size = concat_mask.shape[0]
+
+        # Modality Dropout: на 30% примеров трейна маскируем 1 случайную модальность (2 всегда активны)
+        full_rows = torch.ones(batch_size, dtype=torch.bool, device=concat_mask.device)
+        if self.training and self.modality_dropout > 0.0:
+            drop_draw = torch.rand(batch_size, device=concat_mask.device) < self.modality_dropout
+            drop_mod = torch.randint(0, 3, (batch_size,), device=concat_mask.device)
+            for idx, (start, end) in enumerate(slices):
+                rows = drop_draw & (drop_mod == idx)
+                if rows.any():
+                    concat_mask[rows, start:end] = 0
+            full_rows = ~drop_draw
+
         fused = self.transformer(concat_tokens, src_key_padding_mask=(concat_mask == 0))
 
-        scores = self.attn_pool(fused).squeeze(-1).masked_fill(concat_mask == 0, -1e9)
-        weights = torch.softmax(scores.float(), dim=1).to(fused.dtype)
-        z_pre = torch.bmm(weights.unsqueeze(1), fused).squeeze(1)
+        if self.balanced_pool and self.mod_pool is not None:
+            mod_vecs: List[torch.Tensor] = []
+            mod_alive: List[torch.Tensor] = []
+            for start, end in slices:
+                m_tok = fused[:, start:end]
+                m_mask = concat_mask[:, start:end]
+                alive = m_mask.sum(dim=1) > 0
+                mod_alive.append(alive)
+                s = self.attn_pool(m_tok).squeeze(-1).masked_fill(m_mask == 0, -1e9)
+                w = torch.softmax(s.float(), dim=1).to(m_tok.dtype)
+                mod_vecs.append(torch.bmm(w.unsqueeze(1), m_tok).squeeze(1))
+
+            z_stack = torch.stack(mod_vecs, dim=1)       # (B, 3, d_model)
+            alive_mask = torch.stack(mod_alive, dim=1)   # (B, 3)
+            m_scores = self.mod_pool(z_stack).squeeze(-1).masked_fill(~alive_mask, -1e9)
+            m_weights = torch.softmax(m_scores.float(), dim=1).to(z_stack.dtype)
+            z_pre = torch.bmm(m_weights.unsqueeze(1), z_stack).squeeze(1)
+            shares_per_sample = m_weights # (B, 3)
+        else:
+            scores = self.attn_pool(fused).squeeze(-1).masked_fill(concat_mask == 0, -1e9)
+            weights = torch.softmax(scores.float(), dim=1).to(fused.dtype)
+            z_pre = torch.bmm(weights.unsqueeze(1), fused).squeeze(1)
+            shares_per_sample = torch.stack(
+                [weights[:, start:end].sum(dim=1) for start, end in slices],
+                dim=1,
+            )
 
         modality_mass = {
-            name: float(weights[:, start:end].sum(dim=1).mean().detach())
-            for name, (start, end) in zip(modality_names, slices)
+            name: float(shares_per_sample[:, idx].mean().detach())
+            for idx, name in enumerate(modality_names)
         }
-        return z_pre, modality_mass, z_pre.new_zeros(())
+
+
+        if self.training and self.balance_weight > 0.0 and full_rows.any():
+            mean_shares = shares_per_sample[full_rows].mean(dim=0)
+            over = F.relu(mean_shares - 0.50).pow(2).sum()
+            under = F.relu(0.20 - mean_shares).pow(2).sum()
+            balance_loss = self.balance_weight * (over + under)
+        else:
+            balance_loss = z_pre.new_zeros(())
+
+        return z_pre, modality_mass, balance_loss
 
 
 # Geometry
@@ -705,17 +780,16 @@ class CRMFLoss(nn.Module):
             self.ema_var.mul_(self.ema_gamma).add_(diff.pow(2), alpha=1.0 - self.ema_gamma)
 
     def get_adaptive_betas(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        log_vars = self.log_vars.clamp(-2.0, 2.0)
+        logits = self.log_vars.clamp(-2.0, 2.0)
 
-        inv_var = 1.0 / (self.ema_var + self.var_eps)
+        rel_var = self.ema_var / (self.ema_mean.pow(2) + 1e-4)
+        inv_var = 1.0 / (rel_var + self.var_eps)
         beta_adapt = (inv_var / inv_var.sum()).clamp(min=0.15, max=0.55)
         beta_adapt = beta_adapt / beta_adapt.sum()
 
-        weights_learn = torch.exp(-log_vars)
-        beta_learn = weights_learn / weights_learn.sum()
-
+        beta_learn = torch.softmax(-logits, dim=0)
         beta = self.omega * beta_learn + (1.0 - self.omega) * beta_adapt
-        return beta, log_vars
+        return beta, logits
 
     def forward(
         self,
@@ -738,12 +812,16 @@ class CRMFLoss(nn.Module):
         loss_head = self.lambda_head * (head_reg_loss if head_reg_loss is not None else preds_live.new_zeros(()))
 
         beta, log_vars = self.get_adaptive_betas()
-        w_reg, w_corr, w_cov = 3.0 * beta[0], 3.0 * beta[1], 3.0 * beta[2]
+        w_reg, w_corr, w_cov = 3.0 * beta[0].detach(), 3.0 * beta[1].detach(), 3.0 * beta[2].detach()
 
         task_losses_raw = torch.stack([loss_reg.detach(), loss_corr.detach(), loss_cov.detach()])
-        kendall_reg = 0.5 * self.omega * (torch.exp(-log_vars) * task_losses_raw + log_vars).mean()
+        rel_losses = task_losses_raw / (self.ema_mean + 1e-4)
+        beta_reg = 0.5 * self.omega * (torch.exp(-log_vars) * rel_losses + log_vars).mean()
 
-        backward_loss = w_reg.detach() * loss_reg + w_corr.detach() * loss_corr + w_cov.detach() * loss_cov + loss_router + loss_head + kendall_reg
+        backward_loss = (
+            w_reg * loss_reg + w_corr * loss_corr + w_cov * loss_cov
+            + loss_router + loss_head + beta_reg
+        )
 
         display_total = float((w_reg * loss_reg + w_corr * loss_corr + w_cov * loss_cov + loss_router + loss_head).detach())
         stats = {
@@ -761,12 +839,15 @@ class CRMF(nn.Module):
     def __init__(
         self,
         d_model: int = 768,
-        unfreeze_layers: int = 4,
-        video_unfreeze_layers: int = 4,
-        num_audio_tokens: int = 32,
+        unfreeze_layers: int = 6,
+        video_unfreeze_layers: int = 6,
+        num_audio_tokens: int = 16,
         video_model_name: str = "MCG-NJU/videomae-base",
+        balanced_pool: bool = True,
+        video_only: bool = False,
     ) -> None:
         super().__init__()
+        self.video_only = video_only
         self.extractor = ModalitiesExtractor(
             d_model=d_model,
             unfreeze_layers=unfreeze_layers,
@@ -774,7 +855,7 @@ class CRMF(nn.Module):
             num_audio_tokens=num_audio_tokens,
             video_model_name=video_model_name,
         )
-        self.pre_fusion = PreFusionModule(d_model=d_model)
+        self.pre_fusion = PreFusionModule(d_model=d_model, balanced_pool=balanced_pool)
         self.manifold_proj = ManifoldProjection(d_model=d_model, c=1.0)
         self.hyp_expert = HyperbolicExpert(d_model=d_model, num_layers=2, c=1.0, dropout=0.2)
         self.sph_expert = SphericalExpert(d_model=d_model, num_layers=2, dropout=0.2)
@@ -782,6 +863,11 @@ class CRMF(nn.Module):
         self.router = AdaptiveRouter(d_model=d_model, hidden_dim=256, dropout=0.25, temperature=1.5)
         self.geo_fusion = GeometricFusion(d_model=d_model, c=1.0, dropout=0.25)
         self.head = MultiTaskHead(in_dim=d_model, shared_dim=512, adapter_dim=64, num_targets=12, dropout=0.25)
+        if self.video_only:
+            for p in self.extractor.text.parameters():
+                p.requires_grad = False
+            for p in self.extractor.audio.parameters():
+                p.requires_grad = False
 
     def forward(
         self,
@@ -791,14 +877,19 @@ class CRMF(nn.Module):
         attention_mask: torch.Tensor,
         audio_attention_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
-        feats = self.extractor(
-            pixel_values=pixel_values,
-            audio_values=audio_values,
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            audio_attention_mask=audio_attention_mask,
-        )
-        z_pre, modality_mass, mod_balance_loss = self.pre_fusion(feats)
+        if self.video_only:
+            h_v, m_v = self.extractor.video(pixel_values)
+            z_pre, modality_mass = self.pre_fusion.forward_video_only(h_v, m_v)
+            mod_balance_loss = z_pre.new_zeros(())
+        else:
+            feats = self.extractor(
+                pixel_values=pixel_values,
+                audio_values=audio_values,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                audio_attention_mask=audio_attention_mask,
+            )
+            z_pre, modality_mass, mod_balance_loss = self.pre_fusion(feats)
 
         x_h, x_s, x_e = self.manifold_proj(z_pre)
         z_h = self.hyp_expert(x_h)

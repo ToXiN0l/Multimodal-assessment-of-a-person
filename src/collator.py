@@ -1,4 +1,6 @@
-from typing import Any, Dict, List, Tuple
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+import re
 
 import numpy as np
 import pandas as pd
@@ -8,7 +10,9 @@ from scipy.stats import kendalltau, pearsonr, spearmanr
 from torch.utils.data import DataLoader
 
 from src.dataset import TARGET_COLS
-from src.model import CRMF, CRMFLoss, soft_winsorize
+from src.model import CRMF, soft_winsorize
+
+VIDEO_LAYER_RE = re.compile(r"encoder\.layer\.(\d+)\.")
 
 PAPER_TARGET: Dict[str, float] = {
     "spearman_rho": 0.5682,
@@ -20,7 +24,7 @@ PAPER_TARGET: Dict[str, float] = {
 
 
 class CRMFCollator:
-    """Паддит аудио с маской, собирает TTA-ракурсы и токенизирует тексты внутри батча."""
+    """Паддит аудио с маской и токенизирует тексты внутри батча."""
 
     def __init__(self, tokenizer: Any, max_text_len: int = 512) -> None:
         self.tokenizer = tokenizer
@@ -47,7 +51,7 @@ class CRMFCollator:
             max_length=self.max_text_len,
             return_tensors="pt",
         )
-        out: Dict[str, torch.Tensor] = {
+        return {
             "pixel_values": videos,
             "audio_values": audios,
             "audio_attention_mask": audio_mask,
@@ -55,9 +59,6 @@ class CRMFCollator:
             "attention_mask": encoded["attention_mask"],
             "targets": targets,
         }
-        if "pixel_values_tta" in batch[0]:
-            out["pixel_values_tta"] = torch.stack([sample["pixel_values_tta"] for sample in batch])
-        return out
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> Tuple[Dict[str, float], pd.DataFrame]:
@@ -109,43 +110,13 @@ def evaluate(model: CRMF, loader: DataLoader, device: torch.device) -> Dict[str,
     modality_mass_accum: Dict[str, List[float]] = {"text": [], "audio": [], "video": []}
 
     for batch in loader:
-        audio_values = batch["audio_values"].to(device, non_blocking=True)
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        audio_attention_mask = batch["audio_attention_mask"].to(device, non_blocking=True)
-
-        if "pixel_values_tta" in batch:
-            tta_videos = batch["pixel_values_tta"].to(device, non_blocking=True)  # (B, V, T, C, H, W)
-            num_views = tta_videos.shape[1]
-            preds_views: List[torch.Tensor] = []
-            router_views: List[torch.Tensor] = []
-            mass_views: Dict[str, List[float]] = {"text": [], "audio": [], "video": []}
-
-            for view_idx in range(num_views):
-                p_v, _, r_v, m_v = model(
-                    pixel_values=tta_videos[:, view_idx],
-                    audio_values=audio_values,
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    audio_attention_mask=audio_attention_mask,
-                )
-                preds_views.append(p_v)
-                router_views.append(r_v)
-                for name in mass_views:
-                    mass_views[name].append(m_v[name])
-
-            preds = torch.stack(preds_views, dim=0).mean(dim=0)
-            router_weights = torch.stack(router_views, dim=0).mean(dim=0)
-            modality_mass = {name: float(np.mean(vals)) for name, vals in mass_views.items()}
-        else:
-            preds, _, router_weights, modality_mass = model(
-                pixel_values=batch["pixel_values"].to(device, non_blocking=True),
-                audio_values=audio_values,
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                audio_attention_mask=audio_attention_mask,
-            )
-
+        preds, _, router_weights, modality_mass = model(
+            pixel_values=batch["pixel_values"].to(device, non_blocking=True),
+            audio_values=batch["audio_values"].to(device, non_blocking=True),
+            input_ids=batch["input_ids"].to(device, non_blocking=True),
+            attention_mask=batch["attention_mask"].to(device, non_blocking=True),
+            audio_attention_mask=batch["audio_attention_mask"].to(device, non_blocking=True),
+        )
         preds_all.append(preds.cpu().numpy())
         targets_all.append(batch["targets"].numpy())
         router_all.append(router_weights.cpu().numpy())
@@ -176,60 +147,67 @@ def evaluate(model: CRMF, loader: DataLoader, device: torch.device) -> Dict[str,
     }
 
 
-def build_optimizer(
-    model: CRMF,
-    criterion: CRMFLoss,
-    text_lr: float,
-    audio_lr: float,
-    video_lr: float,
-    head_lr: float,
-    backbone_wd: float = 0.05,
-    head_wd: float = 0.10,
-) -> Tuple[torch.optim.Optimizer, List[float]]:
-    """Разбивает параметры по ветвям и отключает weight_decay на нормах, bias и скалярах."""
-    no_decay_keys = ("bias", "norm", "layernorm", "layer_norm", "modality_embeddings", "scale", "log_tau")
-    lr_map = {"text": text_lr, "audio": audio_lr, "video": video_lr, "other": head_lr}
-    wd_map = {"text": backbone_wd, "audio": backbone_wd, "video": backbone_wd, "other": head_wd}
+def get_video_layer_lr(name: str, base_lr: float, num_layers: int, layer_decay: float) -> float:
+    if layer_decay >= 1.0:
+        return base_lr
+    match = VIDEO_LAYER_RE.search(name)
+    if match is not None:
+        layer_idx = int(match.group(1))
+        depth = max(0, (num_layers - 1) - layer_idx)
+        return base_lr * (layer_decay ** depth)
+    if "layernorm" in name.lower():
+        return base_lr
+    return base_lr * (layer_decay ** num_layers)
 
-    buckets: Dict[Tuple[str, bool], List[nn.Parameter]] = {
-        (group_name, use_decay): []
-        for group_name in lr_map
-        for use_decay in (True, False)
-    }
+
+def build_optimizer(
+    model: nn.Module,
+    criterion: Optional[nn.Module] = None,
+    text_lr: float = 1e-5,
+    audio_lr: float = 1e-5,
+    video_lr: float = 2e-5,
+    head_lr: float = 1e-4,
+    backbone_wd: float = 0.05,
+    head_wd: float = 0.05,
+    video_layer_decay: float = 1.0,
+) -> Tuple[torch.optim.Optimizer, List[float]]:
+    no_decay_keys = ("bias", "norm", "layernorm", "layer_norm", "modality_embeddings", "scale", "log_tau")
+    num_video_layers = int(getattr(model.extractor.video.backbone.config, "num_hidden_layers", 12))
+
+    buckets: Dict[Tuple[float, float], List[nn.Parameter]] = defaultdict(list)
 
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
+        is_no_decay = param.ndim <= 1 or any(k in name.lower() for k in no_decay_keys)
 
-        if name.startswith("extractor.text.backbone"):
-            group_name = "text"
-        elif name.startswith("extractor.audio.backbone"):
-            group_name = "audio"
-        elif name.startswith("extractor.video.backbone"):
-            group_name = "video"
+        if name.startswith("extractor.text.backbone."):
+            lr, wd = text_lr, (0.0 if is_no_decay else backbone_wd)
+        elif name.startswith("extractor.audio.backbone."):
+            lr, wd = audio_lr, (0.0 if is_no_decay else backbone_wd)
+        elif name.startswith("extractor.video.backbone."):
+            lr = get_video_layer_lr(name, video_lr, num_video_layers, video_layer_decay)
+            wd = 0.0 if is_no_decay else backbone_wd
         else:
-            group_name = "other"
+            lr, wd = head_lr, (0.0 if is_no_decay else head_wd)
 
-        use_decay = param.ndim > 1 and not any(key in name.lower() for key in no_decay_keys)
-        buckets[(group_name, use_decay)].append(param)
+        if lr <= 0.0:
+            continue
+        buckets[(round(lr, 12), wd)].append(param)
 
-    param_groups: List[Dict[str, Any]] = []
-    for (group_name, use_decay), params in buckets.items():
-        if params:
-            param_groups.append({
-                "params": params,
-                "lr": lr_map[group_name],
-                "weight_decay": wd_map[group_name] if use_decay else 0.0,
-            })
+    if criterion is not None:
+        crit_params = [p for p in criterion.parameters() if p.requires_grad]
+        if crit_params and head_lr > 0.0:
+            buckets[(round(head_lr, 12), 0.0)].extend(crit_params)
 
-    loss_params = [param for param in criterion.parameters() if param.requires_grad]
-    if loss_params:
-        param_groups.append({
-            "params": loss_params,
-            "lr": head_lr * 2.0,
-            "weight_decay": 0.0,
-        })
-
+    param_groups = [
+        {"params": params, "lr": lr, "weight_decay": wd}
+        for (lr, wd), params in buckets.items()
+        if params
+    ]
     optimizer = torch.optim.AdamW(param_groups)
-    max_lrs = [float(group["lr"]) for group in param_groups]
+    max_lrs = [group["lr"] for group in param_groups]
     return optimizer, max_lrs
+
+
+вот код файла collator.py

@@ -1,3 +1,5 @@
+import argparse
+import gc
 import json
 import os
 import random
@@ -40,18 +42,19 @@ def gather_all_ranks(tensor: torch.Tensor) -> torch.Tensor:
 def record_e2e_results(
     save_dir: Path,
     seed: int,
+    video_only: bool,
     history: List[Dict[str, Any]],
     test_res: Dict[str, Any],
     comparison_df: pd.DataFrame,
     best_checkpoint_path: Path,
 ) -> None:
-    """Сохраняет логи сквозного прогона и обновляет общий рекорд в runs/best_run.json."""
+    """Сохраняет логи прогона и обновляет общий рекорд в runs/best_run.json."""
     current_rho = float(test_res["macro"]["spearman_rho"])
     current_mse_raw = float(test_res["macro"]["mse"])
     current_mse_win = float(test_res["macro_win"]["mse"])
 
     run_payload: Dict[str, Any] = {
-        "mode": "end_to_end",
+        "mode": "video_only" if video_only else "end_to_end",
         "run_dir": str(save_dir),
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "seed": seed,
@@ -69,13 +72,13 @@ def record_e2e_results(
     )
 
     lines: List[str] = [
-        f"Run (End-to-End): {save_dir} | Seed: {seed} | Time: {run_payload['timestamp']}",
+        f"Run ({run_payload['mode']}): {save_dir} | Seed: {seed} | Time: {run_payload['timestamp']}",
         "",
         "=== Training History ===",
     ]
     for row in history:
         lines.append(
-            f"  Ep {row['epoch']:02d} | loss={row['loss']:.4f} | "
+            f"  Ep {row['epoch']:02d} | loss={row['loss']:.4f} | betas={row['betas']} | "
             f"tr_rho={row['tr_rho']:.4f} | val_rho={row['val_rho']:.4f} | "
             f"r={row['pearson_r']:.4f} | MSE(raw/win)={row['mse_raw']:.3f}/{row['mse_win']:.3f} | "
             f"mod={row['modality_mass']}"
@@ -102,7 +105,7 @@ def record_e2e_results(
         "seed": seed,
         "text_rho": np.nan,
         "audio_rho": np.nan,
-        "video_rho": np.nan,
+        "video_rho": round(current_rho, 4) if video_only else np.nan,
         "ensemble_rho": np.nan,
         "crmf_spearman_rho": round(current_rho, 4),
         "crmf_kendall_tau_b": round(float(test_res["macro"]["kendall_tau_b"]), 4),
@@ -117,13 +120,16 @@ def record_e2e_results(
     else:
         history_row.to_csv(history_csv, index=False)
 
+    print(f"\nSaved run logs to: {save_dir / 'results.json'} and {save_dir / 'summary.txt'}")
+    if video_only:
+        return
+
     best_file = runs_root / "best_run.json"
     prev_best_rho: Optional[float] = None
     if best_file.exists():
         prev_data = json.loads(best_file.read_text(encoding="utf-8"))
         prev_best_rho = float(prev_data["final_test_macro_raw"]["spearman_rho"])
 
-    print(f"\nSaved run logs to: {save_dir / 'results.json'} and {save_dir / 'summary.txt'}")
     if prev_best_rho is None or current_rho > prev_best_rho:
         delta_str = f" (+{current_rho - prev_best_rho:.4f})" if prev_best_rho is not None else " (first run)"
         best_file.write_text(
@@ -144,25 +150,27 @@ def run_end_to_end(
     seed: int = 752,
     epochs: int = 30,
     patience: int = 5,
-    unfreeze_layers: int = 4,
-    video_unfreeze_layers: Optional[int] = 6,
-    num_audio_tokens: int = 8,
-    keep_checkpoint: bool = True,
-    text_lr: float = 1e-5,
-    audio_lr: float = 1e-5,
     batch_size: int = 4,
-    num_workers: int = 4,
-    video_lr: float = 2e-5,
-    head_lr: float = 1e-4,
-    backbone_wd: float = 0.02,
+    num_workers: int = 0,
+    unfreeze_layers: int = 6,
+    video_unfreeze_layers: Optional[int] = None,
+    num_audio_tokens: int = 32,
+    video_model_name: str = "MCG-NJU/videomae-base",
+    balanced_pool: bool = False,
+    video_only: bool = False,
+    text_lr: float = 1.0e-5,
+    audio_lr: float = 1.0e-5,
+    video_lr: float = 2.0e-5,
+    head_lr: float = 1.0e-4,
+    backbone_wd: float = 0.05,
     head_wd: float = 0.05,
+    video_layer_decay: float = 1.0,
     lambda_corr: float = 0.5,
-    lambda_cov: float = 0.15
+    lambda_cov: float = 0.15,
+    keep_checkpoint: bool = False,
 ) -> float:
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device(f"cuda:{local_rank}")
-    torch.cuda.set_device(device)
-    # dist.init_process_group(backend="nccl", device_id=device)
     rank = dist.get_rank()
     world_size = dist.get_world_size()
 
@@ -171,8 +179,9 @@ def run_end_to_end(
     torch.manual_seed(seed + rank)
     torch.cuda.manual_seed_all(seed + rank)
 
+    prefix = "video_only" if video_only else "e2e"
     run_name: List[Optional[str]] = (
-        [f"runs/e2e_seed{seed}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"]
+        [f"runs/{prefix}_seed{seed}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"]
         if rank == 0
         else [None]
     )
@@ -185,7 +194,7 @@ def run_end_to_end(
     dataset_kwargs: Dict[str, Any] = dict(
         metadata_source="datasets/RecruitView/metadata.jsonl",
         video_root="datasets/RecruitView/videos",
-        cache_dir="cache/recruitview_pt_v2",
+        cache_dir="cache/recruitview_pt",
         include_question=True,
         seed=seed,
     )
@@ -193,7 +202,7 @@ def run_end_to_end(
     val_ds = RecruitViewDataset(split="val", augment=False, **dataset_kwargs)
     test_ds = RecruitViewDataset(split="test", augment=False, **dataset_kwargs)
 
-    # Загружаем веса сначала на rank 0, чтобы 8 процессов не конкурировали за .lock кэша HF
+    # Загружаем веса сначала на rank 0, чтобы 8 процессов не бились за .lock кэша HF
     if rank == 0:
         print("Loading DeBERTa / Wav2Vec2 / VideoMAE on rank 0...", flush=True)
     if rank != 0:
@@ -205,7 +214,9 @@ def run_end_to_end(
         unfreeze_layers=unfreeze_layers,
         video_unfreeze_layers=v_layers,
         num_audio_tokens=num_audio_tokens,
-        video_model_name="MCG-NJU/videomae-base",
+        video_model_name=video_model_name,
+        balanced_pool=balanced_pool,
+        video_only=video_only,
     )
 
     if rank == 0:
@@ -226,7 +237,7 @@ def run_end_to_end(
     )
     val_loader = DataLoader(
         val_ds,
-        batch_size=batch_size,
+        batch_size=batch_size * 2,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=True,
@@ -234,7 +245,7 @@ def run_end_to_end(
     )
     test_loader = DataLoader(
         test_ds,
-        batch_size=batch_size,
+        batch_size=batch_size * 2,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=True,
@@ -242,7 +253,13 @@ def run_end_to_end(
     )
 
     crmf = crmf.to(device)
-    ddp_model = DDP(crmf, device_ids=[local_rank], output_device=local_rank)
+    ddp_model = DDP(
+        crmf,
+        device_ids=[local_rank],
+        output_device=local_rank,
+        find_unused_parameters=video_only and balanced_pool,
+        broadcast_buffers=False,
+    )
     criterion = CRMFLoss(lambda_corr=lambda_corr, lambda_cov=lambda_cov).to(device)
 
     optimizer, max_lrs = build_optimizer(
@@ -254,6 +271,7 @@ def run_end_to_end(
         head_lr=head_lr,
         backbone_wd=backbone_wd,
         head_wd=head_wd,
+        video_layer_decay=video_layer_decay,
     )
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer,
@@ -272,9 +290,10 @@ def run_end_to_end(
         total_params = sum(p.numel() for p in crmf.parameters())
         trainable_params = sum(p.numel() for p in crmf.parameters() if p.requires_grad)
         print(
-            f"\nRun (End-to-End): {save_dir} | GPUs={world_size} | "
+            f"\nRun ({prefix}): {save_dir} | GPUs={world_size} | "
             f"eff_batch={batch_size * world_size} | seed={seed} | "
             f"splits={len(train_ds)}/{len(val_ds)}/{len(test_ds)} | "
+            f"unfreeze=(T/A={unfreeze_layers}, V={v_layers}) | "
             f"params={trainable_params / 1e6:.1f}M / {total_params / 1e6:.1f}M",
             flush=True,
         )
@@ -285,6 +304,7 @@ def run_end_to_end(
         criterion.train()
 
         epoch_losses: List[float] = []
+        last_betas: List[float] = [0.333, 0.333, 0.333]
         train_preds: List[np.ndarray] = []
         train_targets: List[np.ndarray] = []
 
@@ -326,6 +346,7 @@ def run_end_to_end(
 
             if rank == 0:
                 epoch_losses.append(stats["loss_total"])
+                last_betas = stats["betas"]
                 train_preds.append(preds.detach().cpu().numpy())
                 train_targets.append(targets.detach().cpu().numpy())
 
@@ -337,7 +358,7 @@ def run_end_to_end(
             val_win = val_res["macro_win"]
 
             print(
-                f"E2E {epoch:02d}/{epochs} | loss={np.mean(epoch_losses):.4f} | "
+                f"Ep {epoch:02d}/{epochs} | loss={np.mean(epoch_losses):.4f} | betas={last_betas} | "
                 f"tr_rho={train_macro['spearman_rho']:.4f} | val_rho={val_raw['spearman_rho']:.4f} | "
                 f"r={val_raw['pearson_r']:.4f} | MSE(raw/win)={val_raw['mse']:.3f}/{val_win['mse']:.3f} | "
                 f"mod={val_res['modality_mass']}",
@@ -346,6 +367,7 @@ def run_end_to_end(
             history.append({
                 "epoch": epoch,
                 "loss": round(float(np.mean(epoch_losses)), 4),
+                "betas": last_betas,
                 "tr_rho": round(float(train_macro["spearman_rho"]), 4),
                 "val_rho": round(float(val_raw["spearman_rho"]), 4),
                 "pearson_r": round(float(val_raw["pearson_r"]), 4),
@@ -369,14 +391,22 @@ def run_end_to_end(
 
     dist.barrier()
 
+    test_rho = 0.0
     if rank == 0:
         crmf.load_state_dict(torch.load(save_path, map_location=device, weights_only=True))
         test_res = evaluate(crmf, test_loader, device)
+        test_rho = float(test_res["macro"]["spearman_rho"])
 
+        paper_ref = (
+            {"model": "Video Only (VMAE) [Paper]", "spearman_rho": 0.4516, "kendall_tau_b": 0.2974, "c_index": 0.6521, "pearson_r": 0.4138, "mse": 0.8847}
+            if video_only
+            else {"model": "CRMF (VMAE+w2v2) [Paper]", **PAPER_TARGET}
+        )
+        label = "CRMF Video-Only" if video_only else "CRMF End-to-End"
         comparison = pd.DataFrame([
-            {"model": "CRMF (VMAE+w2v2) [Paper]", **PAPER_TARGET},
-            {"model": "CRMF End-to-End (raw)", **{k: round(v, 4) for k, v in test_res["macro"].items()}},
-            {"model": "CRMF End-to-End (win)", **{k: round(v, 4) for k, v in test_res["macro_win"].items()}},
+            paper_ref,
+            {"model": f"{label} (raw)", **{k: round(v, 4) for k, v in test_res["macro"].items()}},
+            {"model": f"{label} (win)", **{k: round(v, 4) for k, v in test_res["macro_win"].items()}},
         ])
         print("\n=== Final Comparison vs Paper ===")
         print(comparison.to_string(index=False))
@@ -388,6 +418,7 @@ def run_end_to_end(
         record_e2e_results(
             save_dir=save_dir,
             seed=seed,
+            video_only=video_only,
             history=history,
             test_res=test_res,
             comparison_df=comparison,
@@ -395,41 +426,77 @@ def run_end_to_end(
         )
         if not keep_checkpoint and save_path.exists():
             save_path.unlink()
+
     del train_loader, val_loader, test_loader
     dist.barrier()
     del ddp_model, crmf, optimizer, scheduler, criterion
-    import gc
     gc.collect()
     torch.cuda.empty_cache()
-    return float(best_rho)
-
-    # dist.destroy_process_group()
-    
+    return test_rho
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seeds", type=int, nargs="+", default=[752])
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--unfreeze-layers", type=int, default=6)
+    parser.add_argument("--video-unfreeze-layers", type=int, default=None)
+    parser.add_argument("--num-audio-tokens", type=int, default=32)
+    parser.add_argument("--video-model", type=str, default="MCG-NJU/videomae-base")
+    parser.add_argument("--balanced-pool", action="store_true")
+    parser.add_argument("--video-only", action="store_true")
+    parser.add_argument("--text-lr", type=float, default=1.0e-5)
+    parser.add_argument("--audio-lr", type=float, default=1.0e-5)
+    parser.add_argument("--video-lr", type=float, default=2.0e-5)
+    parser.add_argument("--head-lr", type=float, default=1.0e-4)
+    parser.add_argument("--backbone-wd", type=float, default=0.05)
+    parser.add_argument("--head-wd", type=float, default=0.05)
+    parser.add_argument("--video-layer-decay", type=float, default=1.0)
+    parser.add_argument("--lambda-corr", type=float, default=0.5)
+    parser.add_argument("--lambda-cov", type=float, default=0.15)
+    parser.add_argument("--keep-checkpoint", action="store_true")
+    args = parser.parse_args()
+
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
 
-    run_end_to_end(
-        seed=752,
-        epochs=16,
-        batch_size=4,
-        patience=5,
-        num_workers=4,
-        unfreeze_layers=6,
-        video_unfreeze_layers=4,
-        num_audio_tokens=32,
-        text_lr=1.0e-5,
-        audio_lr=4.0e-6,
-        video_lr=8e-6,
-        head_lr=5.0e-5,
-        backbone_wd=0.06,
-        head_wd=0.10,
-        lambda_corr=0.6,
-        lambda_cov=0.20,
-        keep_checkpoint=True,
-    )
+    rhos: List[float] = []
+    for seed in args.seeds:
+        rho = run_end_to_end(
+            seed=seed,
+            epochs=args.epochs,
+            patience=args.patience,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            unfreeze_layers=args.unfreeze_layers,
+            video_unfreeze_layers=args.video_unfreeze_layers,
+            num_audio_tokens=args.num_audio_tokens,
+            video_model_name=args.video_model,
+            balanced_pool=args.balanced_pool,
+            video_only=args.video_only,
+            text_lr=args.text_lr,
+            audio_lr=args.audio_lr,
+            video_lr=args.video_lr,
+            head_lr=args.head_lr,
+            backbone_wd=args.backbone_wd,
+            head_wd=args.head_wd,
+            video_layer_decay=args.video_layer_decay,
+            lambda_corr=args.lambda_corr,
+            lambda_cov=args.lambda_cov,
+            keep_checkpoint=args.keep_checkpoint,
+        )
+        if dist.get_rank() == 0:
+            rhos.append(rho)
+
+    if dist.get_rank() == 0 and len(rhos) > 1:
+        print(
+            f"\n=== MULTI-SEED SUMMARY ({args.seeds}) === "
+            f"test_rho = {np.mean(rhos):.4f} ± {np.std(rhos):.4f} ({[round(x, 4) for x in rhos]})",
+            flush=True,
+        )
 
     dist.destroy_process_group()
