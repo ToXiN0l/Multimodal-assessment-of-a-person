@@ -4,14 +4,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import (
-    AutoTokenizer,
-    DebertaV2Model,
-    VideoMAEConfig,
-    VideoMAEForVideoClassification,
-    VideoMAEModel,
-    Wav2Vec2Model,
-)
+from transformers import AutoModel, AutoTokenizer, DebertaV2Model, VideoMAEModel
 
 
 def freeze_except_last(
@@ -91,7 +84,8 @@ class AudioEncoder(nn.Module):
         self.num_audio_tokens = num_audio_tokens
         self.unfreeze_layers = unfreeze_layers
 
-        self.backbone = Wav2Vec2Model.from_pretrained(model_name).float()
+        self.backbone = AutoModel.from_pretrained(model_name).float()
+        self.backbone.config.layerdrop = 0.0
         self.backbone.config.apply_spec_augment = False
         self.backbone.config.mask_time_prob = 0.0
         self.backbone.config.mask_feature_prob = 0.0
@@ -111,7 +105,11 @@ class AudioEncoder(nn.Module):
             self.unfreeze_layers if trainable else 0,
             extra_unfreeze=extra,
         )
-        self.backbone.freeze_feature_encoder()
+        if hasattr(self.backbone, "freeze_feature_encoder"):
+            self.backbone.freeze_feature_encoder()
+        elif hasattr(self.backbone, "feature_extractor"):
+            for p in self.backbone.feature_extractor.parameters():
+                p.requires_grad = False
 
     def set_head_trainable(self, trainable: bool) -> None:
         for name, param in self.named_parameters():
@@ -334,7 +332,7 @@ class PreFusionModule(nn.Module):
         dim_feedforward: int = 3072,
         dropout: float = 0.2,
         balanced_pool: bool = False,
-        modality_dropout: float = 0.30,
+        modality_dropout: float = 0.20,
         balance_weight: float = 1.0,
     ) -> None:
         super().__init__()
@@ -734,6 +732,7 @@ class CRMFLoss(nn.Module):
         ema_gamma: float = 0.95,
         omega: float = 0.5,
         var_eps: float = 1e-4,
+        cov_mode: str = "corr",  # "corr" (текущий) или "cov_frob" (Ур. 35 статьи)
     ) -> None:
         super().__init__()
         self.huber_delta = huber_delta
@@ -743,11 +742,24 @@ class CRMFLoss(nn.Module):
         self.ema_gamma = ema_gamma
         self.omega = omega
         self.var_eps = var_eps
+        self.cov_mode = cov_mode
 
         self.log_vars = nn.Parameter(torch.zeros(3))
         self.register_buffer("ema_mean", torch.zeros(3))
         self.register_buffer("ema_var", torch.full((3,), 0.05))
         self.register_buffer("initialized", torch.tensor(False))
+
+    @staticmethod
+    def covariance_alignment_loss(preds: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Точная формула Ур. 35: квадрат нормы Фробениуса разности ковариационных матриц."""
+        if preds.shape[0] < 2:
+            return preds.new_zeros(())
+        p = preds - preds.mean(dim=0, keepdim=True)
+        t = targets - targets.mean(dim=0, keepdim=True)
+        denom = preds.shape[0] - 1
+        cov_p = (p.T @ p) / denom
+        cov_t = (t.T @ t) / denom
+        return (cov_p - cov_t).pow(2).sum()
 
     @staticmethod
     def correlation_loss(preds: torch.Tensor, targets: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -806,7 +818,10 @@ class CRMFLoss(nn.Module):
         stats_preds = preds_global if preds_global is not None else preds_live
         stats_targets = targets_global if targets_global is not None else targets_live
         loss_corr = self.lambda_corr * self.correlation_loss(stats_preds, stats_targets)
-        loss_cov = self.lambda_cov * self.correlation_matrix_loss(stats_preds, stats_targets)
+        if self.cov_mode == "cov_frob":
+            loss_cov = self.lambda_cov * self.covariance_alignment_loss(stats_preds, stats_targets)
+        else:
+            loss_cov = self.lambda_cov * self.correlation_matrix_loss(stats_preds, stats_targets)
 
         loss_router = router_reg_loss if router_reg_loss is not None else preds_live.new_zeros(())
         loss_head = self.lambda_head * (head_reg_loss if head_reg_loss is not None else preds_live.new_zeros(()))
@@ -843,6 +858,7 @@ class CRMF(nn.Module):
         video_unfreeze_layers: int = 6,
         num_audio_tokens: int = 16,
         video_model_name: str = "MCG-NJU/videomae-base",
+        audio_model_name: str = "facebook/wav2vec2-base",
         balanced_pool: bool = True,
         video_only: bool = False,
     ) -> None:
@@ -854,6 +870,7 @@ class CRMF(nn.Module):
             video_unfreeze_layers=video_unfreeze_layers,
             num_audio_tokens=num_audio_tokens,
             video_model_name=video_model_name,
+            audio_model_name=audio_model_name
         )
         self.pre_fusion = PreFusionModule(d_model=d_model, balanced_pool=balanced_pool)
         self.manifold_proj = ManifoldProjection(d_model=d_model, c=1.0)

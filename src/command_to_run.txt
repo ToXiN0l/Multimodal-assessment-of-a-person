@@ -1,0 +1,5 @@
+PYTHONUNBUFFERED=1 NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=1 \
+torchrun --nproc_per_node=8 --master_port=29635 -m src.overnight_suite \
+  --cache-dir cache/recruitview_pt \
+  --seeds 42 123 752 2024 2025 \
+  --hubert-seeds 42 123 752 2024 2025

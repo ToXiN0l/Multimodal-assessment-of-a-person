@@ -158,6 +158,8 @@ def run_end_to_end(
     video_model_name: str = "MCG-NJU/videomae-base",
     balanced_pool: bool = False,
     video_only: bool = False,
+    no_augment: bool = False,
+    cov_mode: str = "corr",
     text_lr: float = 1.0e-5,
     audio_lr: float = 1.0e-5,
     video_lr: float = 2.0e-5,
@@ -198,7 +200,7 @@ def run_end_to_end(
         include_question=True,
         seed=seed,
     )
-    train_ds = RecruitViewDataset(split="train", augment=True, **dataset_kwargs)
+    train_ds = RecruitViewDataset(split="train", augment=not no_augment, **dataset_kwargs)
     val_ds = RecruitViewDataset(split="val", augment=False, **dataset_kwargs)
     test_ds = RecruitViewDataset(split="test", augment=False, **dataset_kwargs)
 
@@ -260,7 +262,7 @@ def run_end_to_end(
         find_unused_parameters=video_only and balanced_pool,
         broadcast_buffers=False,
     )
-    criterion = CRMFLoss(lambda_corr=lambda_corr, lambda_cov=lambda_cov).to(device)
+    criterion = CRMFLoss(lambda_corr=lambda_corr, lambda_cov=lambda_cov, cov_mode=cov_mode).to(device)
 
     optimizer, max_lrs = build_optimizer(
         model=crmf,
@@ -440,6 +442,8 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, nargs="+", default=[752])
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--no-augment", action="store_true")
+    parser.add_argument("--cov-mode", type=str, default="corr", choices=["corr", "cov_frob"])
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--unfreeze-layers", type=int, default=6)
@@ -480,6 +484,8 @@ if __name__ == "__main__":
             video_only=args.video_only,
             text_lr=args.text_lr,
             audio_lr=args.audio_lr,
+            no_augment=args.no_augment,
+            cov_mode=args.cov_mode,
             video_lr=args.video_lr,
             head_lr=args.head_lr,
             backbone_wd=args.backbone_wd,

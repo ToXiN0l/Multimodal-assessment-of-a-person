@@ -208,6 +208,3 @@ def build_optimizer(
     optimizer = torch.optim.AdamW(param_groups)
     max_lrs = [group["lr"] for group in param_groups]
     return optimizer, max_lrs
-
-
-вот код файла collator.py

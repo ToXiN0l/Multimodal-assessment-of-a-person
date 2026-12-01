@@ -100,7 +100,7 @@ class RecruitViewDataset(Dataset):
         split: str = "all",
         split_ratios: Tuple[float, float, float] = (0.70, 0.15, 0.15),
         seed: int = 42,
-        cache_dir: Optional[Union[str, Path]] = "cache/recruitview_pt_v2",
+        cache_dir: Optional[Union[str, Path]] = "cache/recruitview_pt",
         num_frames: int = 16,
         frame_size: int = 224,
         sample_rate: int = 16000,
