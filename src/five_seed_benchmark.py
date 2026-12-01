@@ -1,10 +1,26 @@
+"""Five-seed user-disjoint benchmark for CRMF on RecruitView.
+
+Reproduces the end-to-end CRMF results with VideoMAE-base + DeBERTa-v3-base
+paired with Wav2Vec2-base and HuBERT-base-ls960, plus their 50/50 ensemble.
+
+Usage (full 5-seed benchmark, 8 GPUs):
+    PYTHONUNBUFFERED=1 NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=1 \
+    torchrun --nproc_per_node=8 --master_port=29635 -m src.five_seed_benchmark \
+      --cache-dir cache/recruitview_pt
+
+Usage (single best split reproduction: 0.5100 / 0.5245 / 0.5305):
+    PYTHONUNBUFFERED=1 NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=1 \
+    torchrun --nproc_per_node=8 --master_port=29635 -m src.five_seed_benchmark \
+      --cache-dir cache/recruitview_pt \
+      --seeds 2024
+"""
+
 import argparse
 import gc
 import inspect
 import json
 import os
 import random
-import shutil
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -28,14 +44,14 @@ import torch.distributed.nn.functional as dist_nn
 import torch.nn as nn
 from scipy.stats import rankdata
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
 from src.collator import CRMFCollator, PAPER_TARGET, build_optimizer, compute_metrics
 from src.dataset import RecruitViewDataset, TARGET_COLS
 from src.model import CRMF, CRMFLoss, soft_winsorize
 
-# Таблицы 8 и 9 статьи arXiv:2512.00450 для CRMF (VMAE + w2v2)
+# Reference per-target Spearman rho from arXiv:2512.00450 (Tables 8 & 9, VMAE + w2v2)
 PAPER_PER_TARGET_RHO: Dict[str, float] = {
     "openness": 0.6384,
     "conscientiousness": 0.5572,
@@ -51,9 +67,14 @@ PAPER_PER_TARGET_RHO: Dict[str, float] = {
     "overall_performance": 0.6519,
 }
 
+AUDIO_BACKBONES: Dict[str, str] = {
+    "w2v2": "facebook/wav2vec2-base",
+    "hubert": "facebook/hubert-base-ls960",
+}
+
 
 def call_supported(fn: Any, **kwargs: Any) -> Any:
-    """Передаёт только те именованные аргументы, которые поддерживает текущая сигнатура fn."""
+    """Invoke `fn` with only the keyword arguments accepted by its signature."""
     sig = inspect.signature(fn)
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         return fn(**kwargs)
@@ -62,101 +83,51 @@ def call_supported(fn: Any, **kwargs: Any) -> Any:
 
 
 def gather_all_ranks(tensor: torch.Tensor) -> torch.Tensor:
+    """Differentiably gather tensors across all DDP ranks."""
     return torch.cat(dist_nn.all_gather(tensor.contiguous()), dim=0)
 
 
 def set_seeds(seed: int) -> None:
+    """Fix Python, NumPy, and PyTorch random seeds."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
 
-def compute_icc_table(metadata_path: str, video_root: str, cache_dir: str) -> pd.DataFrame:
-    """Считает ICC(1) и Eta^2 по user_no для всех 12 шкал."""
-    ds_all = RecruitViewDataset(
-        metadata_source=metadata_path,
-        video_root=video_root,
-        cache_dir=cache_dir,
-        split="all",
-        augment=False,
-    )
-    df = ds_all.df.copy()
-    rows: List[Dict[str, Any]] = []
-    for col in TARGET_COLS:
-        g = df.groupby("user_no")[col]
-        n_groups = g.ngroups
-        n_total = len(df)
-        k_bar = (n_total - (g.size() ** 2).sum() / n_total) / (n_groups - 1)
-        grand_mean = df[col].mean()
-        ss_between = (g.size() * (g.mean() - grand_mean) ** 2).sum()
-        ss_within = ((df[col] - g.transform("mean")) ** 2).sum()
-        msb = ss_between / (n_groups - 1)
-        msw = ss_within / (n_total - n_groups)
-        icc1 = (msb - msw) / (msb + (k_bar - 1.0) * msw)
-        eta_sq = ss_between / (ss_between + ss_within)
-        rows.append({
-            "target": col,
-            "icc1": round(float(icc1), 4),
-            "eta_sq": round(float(eta_sq), 4),
-            "within_std": round(float(g.std().mean()), 4),
-            "between_std": round(float(g.mean().std()), 4),
-        })
-    return pd.DataFrame(rows)
-
-
 def build_datasets(
     metadata_path: str,
     video_root: str,
     cache_dir: str,
-    split_seed: int,
-    split_mode: str = "user_disjoint",  # "user_disjoint" или "clip_random"
+    seed: int,
     augment: bool = True,
-) -> Tuple[Any, Any, Any, Dict[str, Any]]:
+) -> Tuple[RecruitViewDataset, RecruitViewDataset, RecruitViewDataset, Dict[str, Any]]:
+    """Build strictly user-disjoint train/val/test splits."""
     common = dict(
         metadata_source=metadata_path,
         video_root=video_root,
         cache_dir=cache_dir,
-        seed=split_seed,
+        seed=seed,
     )
-    if split_mode == "user_disjoint":
-        train_ds = RecruitViewDataset(split="train", augment=augment, **common)
-        val_ds = RecruitViewDataset(split="val", augment=False, **common)
-        test_ds = RecruitViewDataset(split="test", augment=False, **common)
-        overlap = len(set(train_ds.df["user_no"]) & set(test_ds.df["user_no"]))
-        info = {
-            "split_mode": split_mode,
-            "sizes": (len(train_ds), len(val_ds), len(test_ds)),
-            "train_test_user_overlap": overlap,
-            "test_unique_users": int(test_ds.df["user_no"].nunique()),
-        }
-        return train_ds, val_ds, test_ds, info
+    train_ds = RecruitViewDataset(split="train", augment=augment, **common)
+    val_ds = RecruitViewDataset(split="val", augment=False, **common)
+    test_ds = RecruitViewDataset(split="test", augment=False, **common)
 
-    # Clip-level random split (70/15/15) для проверки гипотезы утечки идентичности
-    full_train = RecruitViewDataset(split="all", augment=augment, **common)
-    full_eval = RecruitViewDataset(split="all", augment=False, **common)
-    n = len(full_eval)
-    rng = np.random.default_rng(split_seed)
-    perm = rng.permutation(n)
-    n_tr = int(round(n * 0.70))
-    n_va = int(round(n * 0.15))
-    tr_idx = perm[:n_tr].tolist()
-    va_idx = perm[n_tr : n_tr + n_va].tolist()
-    te_idx = perm[n_tr + n_va :].tolist()
+    overlap = len(set(train_ds.df["user_no"]) & set(test_ds.df["user_no"]))
+    assert overlap == 0, f"Detected user leakage across splits: {overlap} overlapping users."
 
-    tr_users = set(full_eval.df.iloc[tr_idx]["user_no"])
-    te_users = set(full_eval.df.iloc[te_idx]["user_no"])
-    info = {
-        "split_mode": split_mode,
-        "sizes": (len(tr_idx), len(va_idx), len(te_idx)),
-        "train_test_user_overlap": len(tr_users & te_users),
-        "test_unique_users": len(te_users),
+    split_info = {
+        "split_mode": "user_disjoint",
+        "sizes": (len(train_ds), len(val_ds), len(test_ds)),
+        "train_test_user_overlap": overlap,
+        "test_unique_users": int(test_ds.df["user_no"].nunique()),
     }
-    return Subset(full_train, tr_idx), Subset(full_eval, va_idx), Subset(full_eval, te_idx), info
+    return train_ds, val_ds, test_ds, split_info
 
 
 @torch.inference_mode()
 def evaluate_with_preds(model: CRMF, loader: DataLoader, device: torch.device) -> Dict[str, Any]:
+    """Evaluate CRMF and return raw/winsorized metrics alongside predictions."""
     model.eval()
     preds_all: List[np.ndarray] = []
     targets_all: List[np.ndarray] = []
@@ -206,61 +177,56 @@ def compute_ensemble_metrics(
     test_preds_list: Sequence[np.ndarray],
     test_true: np.ndarray,
 ) -> Dict[str, Any]:
-    """Считает простое среднее, взвешенное по val_rho и ранговое усреднение."""
-    # 1. Простое среднее предсказаний (сохраняет масштаб и MSE)
+    """Compute equal-weight (50/50), val-weighted, and rank-averaged ensemble metrics."""
+    y_true_win = soft_winsorize(torch.from_numpy(test_true)).numpy()
+
+    # 1. Equal-weight average (50/50)
     avg_pred = np.mean(test_preds_list, axis=0)
     avg_raw, avg_pt = compute_metrics(test_true, avg_pred)
-    avg_win, _ = compute_metrics(soft_winsorize(torch.from_numpy(test_true)).numpy(), avg_pred)
+    avg_win, _ = compute_metrics(y_true_win, avg_pred)
 
-    # 2. Взвешенное по val_rho (подбор весов на сетке для 2 моделей, иначе пропорционально val_rho^2)
-    val_rhos = [max(0.01, compute_metrics(val_true, vp)[0]["spearman_rho"]) for vp in val_preds_list]
-    if len(val_preds_list) == 2:
-        best_w, best_v = 0.5, -1.0
-        for w in np.linspace(0.1, 0.9, 17):
-            vp = w * val_preds_list[0] + (1.0 - w) * val_preds_list[1]
-            v = compute_metrics(val_true, vp)[0]["spearman_rho"]
-            if v > best_v:
-                best_v, best_w = v, float(w)
-        weights = [best_w, 1.0 - best_w]
-    else:
-        w_arr = np.array(val_rhos, dtype=np.float64) ** 2
-        weights = (w_arr / w_arr.sum()).tolist()
+    # 2. Validation-weighted average
+    best_w, best_v = 0.5, -1.0
+    for w in np.linspace(0.1, 0.9, 17):
+        vp = w * val_preds_list[0] + (1.0 - w) * val_preds_list[1]
+        v = compute_metrics(val_true, vp)[0]["spearman_rho"]
+        if v > best_v:
+            best_v, best_w = v, float(w)
+    weights = [best_w, 1.0 - best_w]
 
-    w_pred = sum(w * p for w, p in zip(weights, test_preds_list))
+    w_pred = weights[0] * test_preds_list[0] + weights[1] * test_preds_list[1]
     w_raw, _ = compute_metrics(test_true, w_pred)
-    w_win, _ = compute_metrics(soft_winsorize(torch.from_numpy(test_true)).numpy(), w_pred)
+    w_win, _ = compute_metrics(y_true_win, w_pred)
 
-    # 3. Ранговое усреднение (оптимизирует именно ранговые метрики)
-    rank_stack = []
-    for p in test_preds_list:
-        r_mat = np.column_stack([rankdata(p[:, j]) / len(p) for j in range(p.shape[1])])
-        rank_stack.append(r_mat)
+    # 3. Rank average
+    rank_stack = [
+        np.column_stack([rankdata(p[:, j]) / len(p) for j in range(p.shape[1])])
+        for p in test_preds_list
+    ]
     rank_pred = np.mean(rank_stack, axis=0)
     rank_raw, _ = compute_metrics(test_true, rank_pred)
 
     return {
         "weights": [round(float(w), 3) for w in weights],
-        "simple_avg_raw": avg_raw,
-        "simple_avg_win": avg_win,
-        "val_weighted_raw": w_raw,
-        "val_weighted_win": w_win,
+        "simple_avg_raw": {k: round(float(v), 4) for k, v in avg_raw.items()},
+        "simple_avg_win": {k: round(float(v), 4) for k, v in avg_win.items()},
+        "val_weighted_raw": {k: round(float(v), 4) for k, v in w_raw.items()},
+        "val_weighted_win": {k: round(float(v), 4) for k, v in w_win.items()},
         "rank_avg_rho": round(float(rank_raw["spearman_rho"]), 4),
         "simple_avg_per_target": avg_pt.to_dict(orient="records"),
     }
 
 
-def run_single_experiment(
+def run_experiment(
     *,
     tag: str,
-    suite_dir: Path,
+    output_dir: Path,
+    weights_dir: Path,
     metadata_path: str,
     video_root: str,
     cache_dir: str,
-    split_seed: int,
-    train_seed: int,
-    split_mode: str = "user_disjoint",
-    audio_model_name: str = "facebook/wav2vec2-base",
-    video_only: bool = False,
+    seed: int,
+    audio_model_name: str,
     epochs: int = 30,
     patience: int = 5,
     batch_size: int = 4,
@@ -279,24 +245,28 @@ def run_single_experiment(
     device: torch.device,
     rank: int,
     local_rank: int,
-    world_size: int,
 ) -> Optional[Dict[str, Any]]:
-    set_seeds(train_seed + rank)
-    run_dir = suite_dir / tag
+    """Train and evaluate one CRMF configuration, saving best weights under `weights_dir/<tag>/`."""
+    set_seeds(seed + rank)
+
+    run_dir = output_dir / tag
+    exp_weights_dir = weights_dir / tag
+    best_ckpt_path = exp_weights_dir / "best_model.pt"
+
     if rank == 0:
         run_dir.mkdir(parents=True, exist_ok=True)
+        exp_weights_dir.mkdir(parents=True, exist_ok=True)
     dist.barrier()
 
     train_ds, val_ds, test_ds, split_info = build_datasets(
         metadata_path=metadata_path,
         video_root=video_root,
         cache_dir=cache_dir,
-        split_seed=split_seed,
-        split_mode=split_mode,
+        seed=seed,
         augment=augment,
     )
 
-    # Сначала грузит rank 0, чтобы кэш HF (вкл. HuBERT) скачался без гонок
+    # Download/load HuggingFace checkpoints on rank 0 first to avoid cache races
     if rank != 0:
         dist.barrier()
     model = call_supported(
@@ -308,7 +278,7 @@ def run_single_experiment(
         audio_model_name=audio_model_name,
         video_model_name="MCG-NJU/videomae-base",
         balanced_pool=False,
-        video_only=video_only,
+        video_only=False,
     ).to(device)
     if rank == 0:
         dist.barrier()
@@ -318,7 +288,7 @@ def run_single_experiment(
         model.pre_fusion.balance_weight = 1.0
 
     collator = CRMFCollator(model.extractor.tokenizer, max_text_len=512)
-    train_sampler = DistributedSampler(train_ds, shuffle=True, seed=train_seed, drop_last=True)
+    train_sampler = DistributedSampler(train_ds, shuffle=True, seed=seed, drop_last=True)
 
     train_loader = DataLoader(
         train_ds,
@@ -357,7 +327,7 @@ def run_single_experiment(
         device_ids=[local_rank],
         output_device=local_rank,
         broadcast_buffers=False,
-        find_unused_parameters=video_only,
+        find_unused_parameters=False,
     )
 
     optimizer, max_lrs = call_supported(
@@ -385,17 +355,15 @@ def run_single_experiment(
         n_train = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
         print(
             f"\n==================== [{tag}] ====================\n"
-            f"mode={'video_only' if video_only else 'e2e'} | audio={audio_model_name} | "
-            f"split={split_mode} (s={split_seed}, tr_s={train_seed}) | "
-            f"sizes={split_info['sizes']} | user_overlap={split_info['train_test_user_overlap']} | "
-            f"params={n_train:.1f}M / {n_total:.1f}M",
+            f"audio={audio_model_name} | seed={seed} | splits={split_info['sizes']} | "
+            f"user_overlap={split_info['train_test_user_overlap']} | "
+            f"params={n_train:.1f}M / {n_total:.1f}M | weights={best_ckpt_path}",
             flush=True,
         )
 
     best_val_rho = -float("inf")
     best_epoch = 0
     no_improve = 0
-    tmp_ckpt = run_dir / "_tmp_best.pt"
     history: List[Dict[str, Any]] = []
 
     for epoch in range(1, epochs + 1):
@@ -487,7 +455,7 @@ def run_single_experiment(
                 best_val_rho = val_rho
                 best_epoch = epoch
                 no_improve = 0
-                torch.save(model.state_dict(), tmp_ckpt)
+                torch.save(model.state_dict(), best_ckpt_path)
             else:
                 no_improve += 1
                 if no_improve >= patience:
@@ -501,11 +469,10 @@ def run_single_experiment(
 
     result: Optional[Dict[str, Any]] = None
     if rank == 0:
-        model.load_state_dict(torch.load(tmp_ckpt, map_location=device, weights_only=True))
+        model.load_state_dict(torch.load(best_ckpt_path, map_location=device, weights_only=True))
         val_best = evaluate_with_preds(model, val_loader, device)
         test_best = evaluate_with_preds(model, test_loader, device)
 
-        # Сохраняем лёгкие предсказания для ансамблей
         np.save(run_dir / "val_preds.npy", val_best["y_pred"])
         np.save(run_dir / "val_targets.npy", val_best["y_true"])
         np.save(run_dir / "test_preds.npy", test_best["y_pred"])
@@ -514,10 +481,7 @@ def run_single_experiment(
         result = {
             "tag": tag,
             "audio_model": audio_model_name,
-            "video_only": video_only,
-            "split_mode": split_mode,
-            "split_seed": split_seed,
-            "train_seed": train_seed,
+            "seed": seed,
             "split_info": split_info,
             "best_epoch": best_epoch,
             "stopped_epoch": len(history),
@@ -529,8 +493,11 @@ def run_single_experiment(
             "per_target": test_best["per_target"].to_dict(orient="records"),
             "history": history,
             "pred_dir": str(run_dir),
-            "tmp_ckpt": str(tmp_ckpt),
+            "weights_path": str(best_ckpt_path),
         }
+
+        with open(exp_weights_dir / "summary.json", "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2, ensure_ascii=False)
 
         print(
             f"--> [{tag} DONE] best_ep={best_epoch}/{len(history)} | val_rho={result['val_rho']:.4f} | "
@@ -539,86 +506,71 @@ def run_single_experiment(
             f"c_idx={result['test_raw']['c_index']:.4f} | "
             f"r={result['test_raw']['pearson_r']:.4f} | "
             f"MSE(raw/win)={result['test_raw']['mse']:.4f}/{result['test_win']['mse']:.4f} | "
-            f"mod={result['modality_mass']} | router={result['router_weights']}",
+            f"mod={result['modality_mass']} | router={result['router_weights']} | "
+            f"saved={best_ckpt_path}",
             flush=True,
         )
 
     dist.barrier()
 
-    # Освобождаем GPU память перед следующим прогоном
     del ddp_model, model, criterion, optimizer, scheduler, train_loader, val_loader, test_loader
     gc.collect()
     torch.cuda.empty_cache()
     return result
 
 
-def write_report(suite_dir: Path, state: Dict[str, Any]) -> None:
-    """Пишет обновляемый сводный отчёт после каждого завершённого блока."""
-    with open(suite_dir / "overnight_results.json", "w", encoding="utf-8") as f:
+def _format_single_backbone_section(title: str, runs: List[Dict[str, Any]]) -> List[str]:
+    lines = [f"=== {title} ==="]
+    for r in runs:
+        lines.append(
+            f"  seed={r['seed']:4d} | val={r['val_rho']:.4f} | "
+            f"test_rho={r['test_raw']['spearman_rho']:.4f} | tau={r['test_raw']['kendall_tau_b']:.4f} | "
+            f"c_idx={r['test_raw']['c_index']:.4f} | r={r['test_raw']['pearson_r']:.4f} | "
+            f"MSE(raw/win)={r['test_raw']['mse']:.4f}/{r['test_win']['mse']:.4f} | "
+            f"mod={r['modality_mass']} | ckpt={r['weights_path']}"
+        )
+
+    rhos = [r["test_raw"]["spearman_rho"] for r in runs]
+    taus = [r["test_raw"]["kendall_tau_b"] for r in runs]
+    cidx = [r["test_raw"]["c_index"] for r in runs]
+    rs = [r["test_raw"]["pearson_r"] for r in runs]
+    mse_r = [r["test_raw"]["mse"] for r in runs]
+    mse_w = [r["test_win"]["mse"] for r in runs]
+    lines.append(
+        f"  --> MEAN ± STD ({len(runs)} seeds): "
+        f"rho={np.mean(rhos):.4f}±{np.std(rhos):.4f} | "
+        f"tau={np.mean(taus):.4f}±{np.std(taus):.4f} | "
+        f"c_idx={np.mean(cidx):.4f}±{np.std(cidx):.4f} | "
+        f"r={np.mean(rs):.4f}±{np.std(rs):.4f} | "
+        f"MSE_raw={np.mean(mse_r):.4f}±{np.std(mse_r):.4f} | "
+        f"MSE_win={np.mean(mse_w):.4f}±{np.std(mse_w):.4f}\n"
+    )
+    return lines
+
+
+def write_report(output_dir: Path, state: Dict[str, Any]) -> None:
+    """Persist structured JSON and human-readable benchmark report."""
+    with open(output_dir / "benchmark_results.json", "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2, ensure_ascii=False)
 
     lines: List[str] = [
         "========================================================================",
-        f"CRMF OVERNIGHT SUITE REPORT | Updated: {datetime.now().isoformat(timespec='seconds')}",
+        f"CRMF USER-DISJOINT BENCHMARK REPORT | Updated: {datetime.now().isoformat(timespec='seconds')}",
+        f"Weights Directory: {state['weights_dir']}",
         f"Paper Target CRMF (VMAE+w2v2): rho={PAPER_TARGET['spearman_rho']}, "
         f"tau={PAPER_TARGET['kendall_tau_b']}, c_idx={PAPER_TARGET['c_index']}, "
         f"r={PAPER_TARGET['pearson_r']}, mse={PAPER_TARGET['mse']}",
         "========================================================================\n",
     ]
 
-    # Блок 1: ICC + Leakage
-    if "icc" in state:
-        icc_df = pd.DataFrame(state["icc"])
-        lines.append("=== [STEP 3A] ICC(1) & Eta^2 by user_no ===")
-        lines.append(icc_df.to_string(index=False))
-        lines.append(f"Mean ICC(1) = {icc_df['icc1'].mean():.4f} | Mean Eta^2 = {icc_df['eta_sq'].mean():.4f}\n")
+    if state["w2v2"]:
+        lines.extend(_format_single_backbone_section("CRMF (VideoMAE + Wav2Vec2)", state["w2v2"]))
 
-    if "step3_leakage" in state and state["step3_leakage"]:
-        lines.append("=== [STEP 3B] Clip-Level Split Leakage Test (seed=42) ===")
-        for item in state["step3_leakage"]:
-            lines.append(
-                f"  {item['tag']:26s} | user_overlap={item['split_info']['train_test_user_overlap']:3d} | "
-                f"val_rho={item['val_rho']:.4f} | test_rho={item['test_raw']['spearman_rho']:.4f} | "
-                f"r={item['test_raw']['pearson_r']:.4f} | "
-                f"MSE(raw/win)={item['test_raw']['mse']:.4f}/{item['test_win']['mse']:.4f} | "
-                f"mod={item['modality_mass']}"
-            )
-        lines.append("")
-
-    # Блок 2: 5-seed w2v2
-    if "step1_w2v2_5seeds" in state and state["step1_w2v2_5seeds"]:
-        runs = state["step1_w2v2_5seeds"]
-        lines.append("=== [STEP 1] 5-Seed User-Disjoint Benchmark: CRMF (VMAE + Wav2Vec2) ===")
-        for r in runs:
-            lines.append(
-                f"  seed={r['split_seed']:4d} | val={r['val_rho']:.4f} | "
-                f"test_rho={r['test_raw']['spearman_rho']:.4f} | tau={r['test_raw']['kendall_tau_b']:.4f} | "
-                f"c_idx={r['test_raw']['c_index']:.4f} | r={r['test_raw']['pearson_r']:.4f} | "
-                f"MSE(raw/win)={r['test_raw']['mse']:.4f}/{r['test_win']['mse']:.4f} | "
-                f"mod={r['modality_mass']}"
-            )
-        rhos = [r["test_raw"]["spearman_rho"] for r in runs]
-        taus = [r["test_raw"]["kendall_tau_b"] for r in runs]
-        cidx = [r["test_raw"]["c_index"] for r in runs]
-        rs = [r["test_raw"]["pearson_r"] for r in runs]
-        mse_r = [r["test_raw"]["mse"] for r in runs]
-        mse_w = [r["test_win"]["mse"] for r in runs]
-        lines.append(
-            f"  --> MEAN ± STD ({len(runs)} seeds): "
-            f"rho={np.mean(rhos):.4f}±{np.std(rhos):.4f} | "
-            f"tau={np.mean(taus):.4f}±{np.std(taus):.4f} | "
-            f"c_idx={np.mean(cidx):.4f}±{np.std(cidx):.4f} | "
-            f"r={np.mean(rs):.4f}±{np.std(rs):.4f} | "
-            f"MSE_raw={np.mean(mse_r):.4f}±{np.std(mse_r):.4f} | "
-            f"MSE_win={np.mean(mse_w):.4f}±{np.std(mse_w):.4f}\n"
-        )
-
-        # Попризнаковая сводка против Таблиц 8 и 9 статьи
         pt_rows = []
         for t_name in TARGET_COLS:
             vals = [
                 next(x["spearman_rho"] for x in r["per_target"] if x["target"] == t_name)
-                for r in runs
+                for r in state["w2v2"]
             ]
             p_val = PAPER_PER_TARGET_RHO[t_name]
             pt_rows.append({
@@ -628,223 +580,134 @@ def write_report(suite_dir: Path, state: Dict[str, Any]) -> None:
                 "paper": p_val,
                 "gap": round(float(np.mean(vals) - p_val), 4),
             })
-        lines.append("--- Per-Target 5-Seed Mean vs Paper (Tables 8 & 9) ---")
+        lines.append("--- Per-Target Mean vs Paper (Tables 8 & 9, VMAE + Wav2Vec2) ---")
         lines.append(pd.DataFrame(pt_rows).to_string(index=False))
         lines.append("")
 
-    # Блок 3A: HuBERT + Ансамбль w2v2 + HuBERT
-    if "step2_hubert" in state and state["step2_hubert"]:
-        h_runs = state["step2_hubert"]
-        lines.append("=== [STEP 2A] CRMF (VMAE + HuBERT) ===")
-        for r in h_runs:
-            lines.append(
-                f"  seed={r['split_seed']:4d} | val={r['val_rho']:.4f} | "
-                f"test_rho={r['test_raw']['spearman_rho']:.4f} | r={r['test_raw']['pearson_r']:.4f} | "
-                f"MSE(raw/win)={r['test_raw']['mse']:.4f}/{r['test_win']['mse']:.4f} | "
-                f"mod={r['modality_mass']}"
-            )
-        h_rhos = [r["test_raw"]["spearman_rho"] for r in h_runs]
-        lines.append(f"  --> HuBERT MEAN ± STD: rho={np.mean(h_rhos):.4f}±{np.std(h_rhos):.4f}\n")
+    if state["hubert"]:
+        lines.extend(_format_single_backbone_section("CRMF (VideoMAE + HuBERT)", state["hubert"]))
 
-    if "step2_w2v2_hubert_ensembles" in state and state["step2_w2v2_hubert_ensembles"]:
-        lines.append("=== [STEP 2A] Ensemble: VMAE+w2v2 + VMAE+HuBERT ===")
-        ens_rhos = []
-        for e in state["step2_w2v2_hubert_ensembles"]:
-            ens_rhos.append(e["simple_avg_raw"]["spearman_rho"])
+    if state["ensembles"]:
+        lines.append("=== Ensemble: CRMF (VMAE+Wav2Vec2) + CRMF (VMAE+HuBERT) ===")
+        ens_rhos: List[float] = []
+        ens_mse_w: List[float] = []
+        for e in state["ensembles"]:
+            rho_50 = e["simple_avg_raw"]["spearman_rho"]
+            ens_rhos.append(rho_50)
+            ens_mse_w.append(e["simple_avg_win"]["mse"])
+            gain = rho_50 - max(e["w2v2_rho"], e["hubert_rho"])
             lines.append(
-                f"  seed={e['split_seed']:4d} | w2v2={e['w2v2_rho']:.4f} | hubert={e['hubert_rho']:.4f} | "
-                f"ENS_50/50={e['simple_avg_raw']['spearman_rho']:.4f} (gain={e['simple_avg_raw']['spearman_rho'] - max(e['w2v2_rho'], e['hubert_rho']):+.4f}) | "
+                f"  seed={e['seed']:4d} | w2v2={e['w2v2_rho']:.4f} | hubert={e['hubert_rho']:.4f} | "
+                f"ENS_50/50={rho_50:.4f} (gain={gain:+.4f}) | "
                 f"ENS_valW({e['weights']})={e['val_weighted_raw']['spearman_rho']:.4f} | "
                 f"ENS_rank={e['rank_avg_rho']:.4f} | "
                 f"MSE(raw/win)={e['simple_avg_raw']['mse']:.4f}/{e['simple_avg_win']['mse']:.4f}"
             )
-        lines.append(f"  --> ENSEMBLE 50/50 MEAN: rho={np.mean(ens_rhos):.4f}±{np.std(ens_rhos):.4f}\n")
-
-    # Блок 3B: Фиксированный сплит 752 (разделение шума обучения + 4-модельный ансамбль)
-    if state.get("step2_fixed_split_752", {}).get("models"):
-        fs = state["step2_fixed_split_752"]
-        lines.append("=== [STEP 2B] Fixed split_seed=752 (Train-Seed Variance & 4-Model Ensemble) ===")
-        for m in fs["models"]:
-            lines.append(
-                f"  {m['tag']:26s} | train_seed={m['train_seed']:4d} | val={m['val_rho']:.4f} | "
-                f"test_rho={m['test_raw']['spearman_rho']:.4f} | MSE(raw/win)={m['test_raw']['mse']:.4f}/{m['test_win']['mse']:.4f}"
-            )
-        w2v_rhos = [m["test_raw"]["spearman_rho"] for m in fs["models"] if "w2v2" in m["tag"]]
         lines.append(
-            f"  --> Same-split w2v2 train-seed std ({len(w2v_rhos)} seeds): "
-            f"{np.mean(w2v_rhos):.4f} ± {np.std(w2v_rhos):.4f}"
+            f"  --> ENSEMBLE 50/50 MEAN ± STD ({len(ens_rhos)} seeds): "
+            f"rho={np.mean(ens_rhos):.4f}±{np.std(ens_rhos):.4f} | "
+            f"MSE_win={np.mean(ens_mse_w):.4f}±{np.std(ens_mse_w):.4f}\n"
         )
-        if "ens_3w2v2" in fs:
-            e3 = fs["ens_3w2v2"]
-            lines.append(
-                f"  --> 3x w2v2 Ensemble:      rho={e3['simple_avg_raw']['spearman_rho']:.4f} | "
-                f"rank_rho={e3['rank_avg_rho']:.4f} | "
-                f"MSE(raw/win)={e3['simple_avg_raw']['mse']:.4f}/{e3['simple_avg_win']['mse']:.4f}"
-            )
-        if "ens_3w2v2_1hubert" in fs:
-            e4 = fs["ens_3w2v2_1hubert"]
-            lines.append(
-                f"  --> 3x w2v2 + 1x HuBERT:   rho={e4['simple_avg_raw']['spearman_rho']:.4f} | "
-                f"valW_rho={e4['val_weighted_raw']['spearman_rho']:.4f} | "
-                f"rank_rho={e4['rank_avg_rho']:.4f} | "
-                f"MSE(raw/win)={e4['simple_avg_raw']['mse']:.4f}/{e4['simple_avg_win']['mse']:.4f}"
-            )
-        lines.append("")
 
-    report_text = "\n".join(lines)
-    (suite_dir / "OVERNIGHT_REPORT.txt").write_text(report_text, encoding="utf-8")
+    (output_dir / "BENCHMARK_REPORT.txt").write_text("\n".join(lines), encoding="utf-8")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Reproduce CRMF 5-seed user-disjoint benchmark (Wav2Vec2, HuBERT, and 50/50 Ensemble)."
+    )
     parser.add_argument("--metadata", type=str, default="datasets/RecruitView/metadata.jsonl")
     parser.add_argument("--video-root", type=str, default="datasets/RecruitView/videos")
     parser.add_argument("--cache-dir", type=str, default="cache/recruitview_pt")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory for logs, predictions, and report.")
+    parser.add_argument("--weights-dir", type=str, default="crmf_best_weights", help="Root directory for per-experiment weights.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 752, 2024, 2025])
-    parser.add_argument("--hubert-seeds", type=int, nargs="+", default=[42, 123, 752])
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5)
-    args = parser.parse_args()
+    parser.add_argument("--batch-size", type=int, default=4, help="Per-GPU batch size (eff_batch = batch_size * world_size).")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
 
     local_rank = int(os.environ["LOCAL_RANK"])
     device = torch.device(f"cuda:{local_rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(backend="nccl", device_id=device)
     rank = dist.get_rank()
-    world_size = dist.get_world_size()
 
     try:
-        suite_box: List[Optional[str]] = (
-            [f"runs/overnight_{datetime.now().strftime('%Y%m%d_%H%M%S')}"]
-            if rank == 0
-            else [None]
-        )
-        dist.broadcast_object_list(suite_box, src=0)
-        suite_dir = Path(str(suite_box[0]))
+        out_box: List[Optional[str]] = [None]
         if rank == 0:
-            suite_dir.mkdir(parents=True, exist_ok=True)
-            print(f"Overnight suite directory: {suite_dir}", flush=True)
+            default_out = f"runs/benchmark_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            out_box[0] = args.output_dir or default_out
+        dist.broadcast_object_list(out_box, src=0)
+
+        output_dir = Path(str(out_box[0]))
+        weights_dir = Path(args.weights_dir)
+        if rank == 0:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            print(f"Output dir:  {output_dir}\nWeights dir: {weights_dir}", flush=True)
         dist.barrier()
 
         state: Dict[str, Any] = {
-            "suite_dir": str(suite_dir),
-            "step3_leakage": [],
-            "step1_w2v2_5seeds": [],
-            "step2_hubert": [],
-            "step2_w2v2_hubert_ensembles": [],
-            "step2_fixed_split_752": {"models": []},
+            "output_dir": str(output_dir),
+            "weights_dir": str(weights_dir),
+            "seeds": args.seeds,
+            "w2v2": [],
+            "hubert": [],
+            "ensembles": [],
         }
-        best_overall_rho = -1.0
 
-        def finalize_ckpt(res: Optional[Dict[str, Any]], allow_record: bool = True) -> None:
-            nonlocal best_overall_rho
-            if rank != 0 or res is None:
-                return
-            tmp_path = Path(res.pop("tmp_ckpt"))
-            rho = res["test_raw"]["spearman_rho"]
-            if allow_record and rho > best_overall_rho and tmp_path.exists():
-                best_overall_rho = rho
-                shutil.copy2(tmp_path, suite_dir / "best_overnight_crmf.pt")
-                state["best_single_model"] = {"tag": res["tag"], "test_rho": rho}
-            if tmp_path.exists():
-                tmp_path.unlink()
-
-        # =====================================================================
-        # БЛОК 1 (ШАГ 3): ICC по user_no + проверка clip-level утечки
-        # =====================================================================
-        if rank == 0:
-            icc_df = compute_icc_table(args.metadata, args.video_root, args.cache_dir)
-            state["icc"] = icc_df.to_dict(orient="records")
-            print("\n=== ICC(1) by user_no ===\n" + icc_df.to_string(index=False), flush=True)
-            write_report(suite_dir, state)
-        dist.barrier()
-
-        for leak_tag, is_vid_only in [
-            ("step3_clip_video_only_s42", True),
-            ("step3_clip_e2e_w2v2_s42", False),
-        ]:
-            res = run_single_experiment(
-                tag=leak_tag,
-                suite_dir=suite_dir,
-                metadata_path=args.metadata,
-                video_root=args.video_root,
-                cache_dir=args.cache_dir,
-                split_seed=42,
-                train_seed=42,
-                split_mode="clip_random",
-                audio_model_name="facebook/wav2vec2-base",
-                video_only=is_vid_only,
-                epochs=args.epochs,
-                patience=args.patience,
-                device=device,
-                rank=rank,
-                local_rank=local_rank,
-                world_size=world_size,
-            )
-            if rank == 0 and res is not None:
-                finalize_ckpt(res, allow_record=False)  # не пишем clip-level в честный рекорд
-                state["step3_leakage"].append(res)
-                write_report(suite_dir, state)
-
-        # =====================================================================
-        # БЛОК 2 (ШАГ 1): 5-сидовый user-disjoint бенчмарк CRMF (VMAE + w2v2)
-        # =====================================================================
         w2v2_by_seed: Dict[int, Dict[str, Any]] = {}
-        for s in args.seeds:
-            res = run_single_experiment(
-                tag=f"step1_w2v2_s{s}",
-                suite_dir=suite_dir,
+
+        # 1. CRMF (VideoMAE + Wav2Vec2)
+        for seed in args.seeds:
+            res = run_experiment(
+                tag=f"crmf_w2v2_seed{seed}",
+                output_dir=output_dir,
+                weights_dir=weights_dir,
                 metadata_path=args.metadata,
                 video_root=args.video_root,
                 cache_dir=args.cache_dir,
-                split_seed=s,
-                train_seed=s,
-                split_mode="user_disjoint",
-                audio_model_name="facebook/wav2vec2-base",
-                video_only=False,
+                seed=seed,
+                audio_model_name=AUDIO_BACKBONES["w2v2"],
                 epochs=args.epochs,
                 patience=args.patience,
+                batch_size=args.batch_size,
                 device=device,
                 rank=rank,
                 local_rank=local_rank,
-                world_size=world_size,
             )
             if rank == 0 and res is not None:
-                finalize_ckpt(res, allow_record=True)
-                state["step1_w2v2_5seeds"].append(res)
-                w2v2_by_seed[s] = res
-                write_report(suite_dir, state)
+                state["w2v2"].append(res)
+                w2v2_by_seed[seed] = res
+                write_report(output_dir, state)
 
-        # =====================================================================
-        # БЛОК 3A (ШАГ 2): CRMF (VMAE + HuBERT) + Ансамбль (w2v2 + HuBERT)
-        # =====================================================================
-        hubert_by_seed: Dict[int, Dict[str, Any]] = {}
-        for s in args.hubert_seeds:
-            res = run_single_experiment(
-                tag=f"step2_hubert_s{s}",
-                suite_dir=suite_dir,
+        # 2. CRMF (VideoMAE + HuBERT) + 50/50 Ensemble
+        for seed in args.seeds:
+            res = run_experiment(
+                tag=f"crmf_hubert_seed{seed}",
+                output_dir=output_dir,
+                weights_dir=weights_dir,
                 metadata_path=args.metadata,
                 video_root=args.video_root,
                 cache_dir=args.cache_dir,
-                split_seed=s,
-                train_seed=s,
-                split_mode="user_disjoint",
-                audio_model_name="facebook/hubert-base-ls960",
-                video_only=False,
+                seed=seed,
+                audio_model_name=AUDIO_BACKBONES["hubert"],
                 epochs=args.epochs,
                 patience=args.patience,
+                batch_size=args.batch_size,
                 device=device,
                 rank=rank,
                 local_rank=local_rank,
-                world_size=world_size,
             )
             if rank == 0 and res is not None:
-                finalize_ckpt(res, allow_record=True)
-                state["step2_hubert"].append(res)
-                hubert_by_seed[s] = res
-
-                if s in w2v2_by_seed:
-                    p_w2v = Path(w2v2_by_seed[s]["pred_dir"])
+                state["hubert"].append(res)
+                if seed in w2v2_by_seed:
+                    p_w2v = Path(w2v2_by_seed[seed]["pred_dir"])
                     p_hub = Path(res["pred_dir"])
                     ens = compute_ensemble_metrics(
                         val_preds_list=[np.load(p_w2v / "val_preds.npy"), np.load(p_hub / "val_preds.npy")],
@@ -852,70 +715,20 @@ def main() -> None:
                         test_preds_list=[np.load(p_w2v / "test_preds.npy"), np.load(p_hub / "test_preds.npy")],
                         test_true=np.load(p_w2v / "test_targets.npy"),
                     )
-                    ens["split_seed"] = s
-                    ens["w2v2_rho"] = w2v2_by_seed[s]["test_raw"]["spearman_rho"]
+                    ens["seed"] = seed
+                    ens["w2v2_rho"] = w2v2_by_seed[seed]["test_raw"]["spearman_rho"]
                     ens["hubert_rho"] = res["test_raw"]["spearman_rho"]
-                    state["step2_w2v2_hubert_ensembles"].append(ens)
-                write_report(suite_dir, state)
+                    state["ensembles"].append(ens)
+                write_report(output_dir, state)
 
-        # =====================================================================
-        # БЛОК 3B (ШАГ 2): Фикс. split_seed=752, разные train_seed + 4-модельный ансамбль
-        # =====================================================================
-        if rank == 0 and 752 in w2v2_by_seed:
-            state["step2_fixed_split_752"]["models"].append(w2v2_by_seed[752])
-
-        extra_752_models: List[Dict[str, Any]] = []
-        for tr_s in (101, 202):
-            res = run_single_experiment(
-                tag=f"step2_w2v2_s752_tr{tr_s}",
-                suite_dir=suite_dir,
-                metadata_path=args.metadata,
-                video_root=args.video_root,
-                cache_dir=args.cache_dir,
-                split_seed=752,
-                train_seed=tr_s,
-                split_mode="user_disjoint",
-                audio_model_name="facebook/wav2vec2-base",
-                video_only=False,
-                epochs=args.epochs,
-                patience=args.patience,
-                device=device,
-                rank=rank,
-                local_rank=local_rank,
-                world_size=world_size,
-            )
-            if rank == 0 and res is not None:
-                finalize_ckpt(res, allow_record=True)
-                extra_752_models.append(res)
-                state["step2_fixed_split_752"]["models"].append(res)
-                write_report(suite_dir, state)
-
-        if rank == 0 and 752 in w2v2_by_seed:
-            w2v_752_dirs = [Path(w2v2_by_seed[752]["pred_dir"])] + [
-                Path(m["pred_dir"]) for m in extra_752_models
-            ]
-            state["step2_fixed_split_752"]["ens_3w2v2"] = compute_ensemble_metrics(
-                val_preds_list=[np.load(d / "val_preds.npy") for d in w2v_752_dirs],
-                val_true=np.load(w2v_752_dirs[0] / "val_targets.npy"),
-                test_preds_list=[np.load(d / "test_preds.npy") for d in w2v_752_dirs],
-                test_true=np.load(w2v_752_dirs[0] / "test_targets.npy"),
-            )
-            if 752 in hubert_by_seed:
-                all4_dirs = w2v_752_dirs + [Path(hubert_by_seed[752]["pred_dir"])]
-                state["step2_fixed_split_752"]["models"].append(hubert_by_seed[752])
-                state["step2_fixed_split_752"]["ens_3w2v2_1hubert"] = compute_ensemble_metrics(
-                    val_preds_list=[np.load(d / "val_preds.npy") for d in all4_dirs],
-                    val_true=np.load(all4_dirs[0] / "val_targets.npy"),
-                    test_preds_list=[np.load(d / "test_preds.npy") for d in all4_dirs],
-                    test_true=np.load(all4_dirs[0] / "test_targets.npy"),
-                )
-            write_report(suite_dir, state)
-            print("\n" + (suite_dir / "OVERNIGHT_REPORT.txt").read_text(encoding="utf-8"), flush=True)
+        if rank == 0:
+            print("\n" + (output_dir / "BENCHMARK_REPORT.txt").read_text(encoding="utf-8"), flush=True)
 
         dist.barrier()
         dist.destroy_process_group()
     except Exception:
         import traceback
+
         traceback.print_exc()
         os._exit(1)
 

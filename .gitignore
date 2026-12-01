@@ -4,6 +4,7 @@ __pycache__/
 datasets/
 cache/
 runs/
+crmf_best_weights/
 *.pt
 *.db
 *.log

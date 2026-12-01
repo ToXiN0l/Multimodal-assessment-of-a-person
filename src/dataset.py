@@ -85,7 +85,7 @@ def _resize_and_center_crop(img: Image.Image, size: int = 224) -> Image.Image:
 
 class RecruitViewDataset(Dataset):
     """
-    Чистый датасет RECRUITVIEW (arXiv:2512.00450) без TTA и мультиклиповых надстроек:
+    Датасет RecruitView (arXiv:2512.00450):
     - 16 равномерных кадров 224x224 (нормализация ImageNet);
     - моно-аудио 16 кГц (до max_audio_sec);
     - транскрипт Whisper (с таймкодами по умолчанию, как на Рисунке 4 статьи);
